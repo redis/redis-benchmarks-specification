@@ -8,6 +8,7 @@ from hashlib import sha1
 from hmac import HMAC
 from unittest.mock import patch, MagicMock
 
+import pytest
 import redis
 
 import redis_benchmarks_specification.__api__.app as app_module
@@ -490,3 +491,190 @@ def test_unallowlisted_push_enqueues_nothing():
     assert (
         calls == []
     ), f"un-allowlisted push enqueued {[c.get('git_hash') for c in calls]}"
+
+
+@pytest.fixture(autouse=True)
+def _pin_push_dedupe():
+    """Pin the dedupe window so an exported BENCHMARK_PUSH_DEDUPE_SECS cannot flip results."""
+    with patch.object(app_module, "BENCHMARK_PUSH_DEDUPE_SECS", 90 * 24 * 60 * 60):
+        yield
+
+
+class _FakeKeyspace:
+    """Just enough of a redis connection for verify_signature and the enqueue claim."""
+
+    def __init__(self, auth_token, set_error=None, delete_error=None):
+        self.store = {"default:auth_token": auth_token}
+        self.set_error = set_error
+        self.delete_error = delete_error
+
+    def get(self, key):
+        return self.store.get(key)
+
+    def set(self, key, value, nx=False, ex=None):
+        if self.set_error is not None:
+            raise self.set_error
+        if nx and key in self.store:
+            return None
+        self.store[key] = value
+        return True
+
+    def delete(self, key):
+        if self.delete_error is not None:
+            raise self.delete_error
+        return 1 if self.store.pop(key, None) is not None else 0
+
+
+def _keyspace_app(auth_token="push-dedupe-test-token"):
+    conn = _FakeKeyspace(auth_token)
+    return create_app(conn, "default"), auth_token, conn
+
+
+def test_consecutive_pushes_do_not_reenqueue_the_previous_head():
+    """On a linear branch a push's `before` is the head the previous push enqueued.
+
+    Enqueuing it again as the baseline would run the full suite twice per push on every
+    platform, which is the volume #460 meant to remove.
+    """
+    flask_app, auth_token, _ = _keyspace_app()
+    first = _push_payload()
+    second = _push_payload(before=first["after"], after="b" * 40)
+    calls, rec = _record_calls()
+    with _allowlisted(), patch.object(
+        app_module, "commit_schema_to_stream", side_effect=rec
+    ):
+        _post_event(flask_app, auth_token, first)
+        resp = _post_event(flask_app, auth_token, second)
+    assert resp.status_code == 200
+    assert resp.json["git_hash"] == second["after"]
+    assert [c["git_hash"] for c in calls] == [
+        first["after"],
+        first["before"],
+        second["after"],
+    ]
+
+
+def test_redelivered_push_enqueues_nothing_new():
+    flask_app, auth_token, _ = _keyspace_app()
+    payload = _push_payload()
+    calls, rec = _record_calls()
+    with _allowlisted(), patch.object(
+        app_module, "commit_schema_to_stream", side_effect=rec
+    ):
+        _post_event(flask_app, auth_token, payload)
+        resp = _post_event(flask_app, auth_token, payload)
+    assert resp.status_code == 200
+    assert "already enqueued" in resp.json["message"]
+    assert [c["git_hash"] for c in calls] == [payload["after"], payload["before"]]
+
+
+def test_force_push_back_to_a_benchmarked_commit_runs_it_again():
+    """Otherwise the branch's newest point stays on the commit the force-push dropped."""
+    flask_app, auth_token, _ = _keyspace_app()
+    first = _push_payload(before="0" * 40)
+    rewind = _push_payload(before="b" * 40, after=first["after"], forced=True)
+    calls, rec = _record_calls()
+    with _allowlisted(), patch.object(
+        app_module, "commit_schema_to_stream", side_effect=rec
+    ):
+        _post_event(flask_app, auth_token, first)
+        _post_event(flask_app, auth_token, rewind)
+    assert [c["git_hash"] for c in calls] == [first["after"], first["after"]]
+
+
+def test_zero_window_disables_push_dedupe():
+    flask_app, auth_token, conn = _keyspace_app()
+    payload = _push_payload(before="0" * 40)
+    calls, rec = _record_calls()
+    with _allowlisted(), patch.object(
+        app_module, "BENCHMARK_PUSH_DEDUPE_SECS", 0
+    ), patch.object(app_module, "commit_schema_to_stream", side_effect=rec):
+        _post_event(flask_app, auth_token, payload)
+        _post_event(flask_app, auth_token, payload)
+    assert [c["git_hash"] for c in calls] == [payload["after"], payload["after"]]
+    assert list(conn.store) == ["default:auth_token"]
+
+
+def test_failed_enqueue_releases_the_claim():
+    """A failed archive fetch or stream write must not block the redelivery for the window."""
+    flask_app, auth_token, conn = _keyspace_app()
+    payload = _push_payload(before="0" * 40)
+    calls = []
+
+    def _fail_then_succeed(fields, *args, **kwargs):
+        calls.append(fields["git_hash"])
+        if len(calls) == 1:
+            return False, dict(fields), "archive not found"
+        return True, dict(fields), None
+
+    with _allowlisted(), patch.object(
+        app_module, "commit_schema_to_stream", side_effect=_fail_then_succeed
+    ):
+        _post_event(flask_app, auth_token, payload)
+        _post_event(flask_app, auth_token, payload)
+    assert calls == [payload["after"], payload["after"]]
+
+    fields = {"git_hash": "c" * 40, "ref_label": "refs/heads/unstable"}
+    with patch.object(
+        app_module, "commit_schema_to_stream", side_effect=ConnectionError("down")
+    ), pytest.raises(ConnectionError):
+        app_module.enqueue_push_commit_once(conn, fields, "redis", "redis")
+    assert not any("c" * 40 in key for key in conn.store)
+
+
+def test_claim_errors_never_block_or_mask_the_enqueue():
+    """Dedupe is an optimisation: a redis error on the claim must not stop or hide a push.
+
+    An API user whose ACL lacks SET on the claim key would otherwise 500 every push, and a
+    failed release would replace the enqueue error the operator needs to see.
+    """
+    nope = redis.exceptions.ResponseError("NOPERM")
+    auth_token = "push-dedupe-test-token"
+    flask_app = create_app(_FakeKeyspace(auth_token, set_error=nope), "default")
+    payload = _push_payload()
+    calls, rec = _record_calls()
+    with _allowlisted(), patch.object(
+        app_module, "commit_schema_to_stream", side_effect=rec
+    ):
+        resp = _post_event(flask_app, auth_token, payload)
+    assert resp.status_code == 200
+    assert [c["git_hash"] for c in calls] == [payload["after"], payload["before"]]
+
+    conn = _FakeKeyspace("unused", delete_error=nope)
+    fields = {"git_hash": "d" * 40, "ref_label": "refs/heads/unstable"}
+    with patch.object(
+        app_module, "commit_schema_to_stream", side_effect=ConnectionError("down")
+    ), pytest.raises(ConnectionError):
+        app_module.enqueue_push_commit_once(conn, fields, "redis", "redis")
+
+
+def test_relabelled_pr_is_enqueued_again():
+    """Re-labelling a PR is how a maintainer asks for a re-run, so it is never deduplicated."""
+    flask_app, auth_token, _ = _keyspace_app()
+    calls, rec = _record_calls()
+    with patch.object(
+        app_module, "compute_pr_scope_fields", return_value=({}, "stub")
+    ), patch.object(app_module, "commit_schema_to_stream", side_effect=rec):
+        _post_labelled_pr(flask_app, auth_token)
+        _post_labelled_pr(flask_app, auth_token)
+    assert len(calls) == 2
+    assert calls[0]["git_hash"] == calls[1]["git_hash"]
+
+
+def test_same_commit_pushed_to_two_branches_is_enqueued_for_each():
+    """Each branch has its own by.branch series, so a shared commit needs a run on both."""
+    flask_app, auth_token, _ = _keyspace_app()
+    unstable = _push_payload(before="0" * 40)
+    release = _push_payload(before="0" * 40, ref="refs/heads/8.8")
+    calls, rec = _record_calls()
+    with patch.multiple(
+        app_module,
+        BENCHMARK_TRIGGER_ORGS="redis",
+        BENCHMARK_TRIGGER_BRANCHES="unstable,8.8",
+    ), patch.object(app_module, "commit_schema_to_stream", side_effect=rec):
+        _post_event(flask_app, auth_token, unstable)
+        _post_event(flask_app, auth_token, release)
+    assert [(c["ref"], c["git_hash"]) for c in calls] == [
+        ("unstable", unstable["after"]),
+        ("8.8", release["after"]),
+    ]

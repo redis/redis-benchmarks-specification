@@ -345,6 +345,16 @@ if BENCHMARK_PR_MAX_FILES <= 0:
         BENCHMARK_PR_MAX_FILES,
     )
     BENCHMARK_PR_MAX_FILES = 100
+# A push enqueues its head and its previous tip. On a linear branch the previous tip is the
+# head the prior push already enqueued, and GitHub may redeliver a webhook, so without a check
+# the same commit runs the full suite twice on every platform. Each (repo, ref, sha) is
+# enqueued at most once within this window; 0 disables the check. The default outlasts the
+# gap between pushes on a release branch.
+BENCHMARK_PUSH_DEDUPE_SECS = parse_int(
+    os.getenv("BENCHMARK_PUSH_DEDUPE_SECS"),
+    90 * 24 * 60 * 60,
+    "BENCHMARK_PUSH_DEDUPE_SECS",
+)
 # Diff-scoping needs to read PR files from the GitHub API. Without a token it runs
 # unauthenticated (60 req/hr) and will usually rate-limit -> silent full-suite fallback.
 if BENCHMARK_PR_DIFF_SCOPING and not GH_TOKEN:
