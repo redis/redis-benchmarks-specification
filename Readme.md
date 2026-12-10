@@ -339,6 +339,19 @@ The active filter is shown in the build-started PR comment, so a scoped run is v
 | `BENCHMARK_PR_MAX_FILES` | `100` | PRs changing more files than this are treated as broad → full suite |
 | `GH_TOKEN` | — | recommended; without it the PR-files lookup is unauthenticated (60/hr) and degrades to full suite |
 
+### Push deduplication
+
+A push to an allowlisted branch enqueues its new head and its previous tip. Each
+(repo, ref, sha) is enqueued at most once within a window, so a webhook redelivery, or a previous
+tip that the prior push already enqueued as its head, does not run the full suite again. The
+previous tip is still enqueued when it was missed, for example after a webhook outage. Labeled
+PRs are never deduplicated, so re-labeling still re-runs. If the claim cannot be written (for
+example an ACL without `SET` on the key), the API logs a warning and enqueues as before.
+
+| env var | default | meaning |
+|---|---|---|
+| `BENCHMARK_PUSH_DEDUPE_SECS` | `7776000` (90 days) | how long an enqueued push commit is remembered; `0` disables deduplication |
+
 ## Directory layout
 
 ### Specifications 
