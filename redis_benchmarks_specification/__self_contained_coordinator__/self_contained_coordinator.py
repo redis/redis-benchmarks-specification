@@ -34,6 +34,10 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 from docker.models.containers import Container
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import ReadTimeout, RequestException
+from urllib3.exceptions import ReadTimeoutError
+
 from redis_benchmarks_specification.__self_contained_coordinator__.rdb_checks import (
     RdbChecks,
 )
@@ -4007,9 +4011,46 @@ def data_prepopulation_step(
                 f"Started preload container {container.name} ({container.id[:12]}) with {preload_timeout}s timeout"
             )
 
-            # Wait for container with timeout
             try:
-                result = container.wait(timeout=preload_timeout)
+                try:
+                    result = container.wait(timeout=preload_timeout)
+                except (ReadTimeout, RequestsConnectionError) as wait_error:
+                    # Requests wraps response-body read timeouts in ConnectionError.
+                    if isinstance(wait_error, RequestsConnectionError) and not (
+                        wait_error.args
+                        and isinstance(wait_error.args[0], ReadTimeoutError)
+                    ):
+                        raise
+
+                    logging.error(
+                        f"Preload container {container.name} timed out after {preload_timeout}s"
+                    )
+                    try:
+                        timeout_logs = container.logs(stdout=True, stderr=True).decode(
+                            "utf-8", errors="replace"
+                        )
+                    except (docker.errors.DockerException, RequestException) as error:
+                        logging.warning(
+                            "Could not read logs from timed-out preload container %s: %s",
+                            container.name,
+                            error,
+                        )
+                    else:
+                        logging.error(
+                            f"Preload container logs before timeout: {timeout_logs}"
+                        )
+                    try:
+                        container.kill()
+                    except (docker.errors.DockerException, RequestException) as error:
+                        logging.warning(
+                            "Could not kill timed-out preload container %s: %s",
+                            container.name,
+                            error,
+                        )
+                    raise TimeoutError(
+                        f"Preload container timed out after {preload_timeout} seconds"
+                    ) from wait_error
+
                 client_container_stdout = container.logs(
                     stdout=True, stderr=False
                 ).decode("utf-8")
@@ -4034,38 +4075,18 @@ def data_prepopulation_step(
                 logging.info(
                     f"Preload container {container.name} completed successfully"
                 )
-
-            except Exception as timeout_error:
-                if "timeout" in str(timeout_error).lower():
-                    logging.error(
-                        f"Preload container {container.name} timed out after {preload_timeout}s"
-                    )
-                    # Get logs before killing
-                    try:
-                        timeout_logs = container.logs(stdout=True, stderr=True).decode(
-                            "utf-8"
-                        )
-                        logging.error(
-                            f"Preload container logs before timeout: {timeout_logs}"
-                        )
-                    except:
-                        pass
-                    # Kill the container
-                    container.kill()
-                    raise Exception(
-                        f"Preload container timed out after {preload_timeout} seconds"
-                    )
-                else:
-                    raise timeout_error
             finally:
-                # Clean up container
                 try:
                     container.remove(force=True)
-                except:
-                    pass
+                except (docker.errors.DockerException, RequestException) as error:
+                    logging.warning(
+                        "Could not remove preload container %s: %s",
+                        container.name,
+                        error,
+                    )
         except Exception as e:
             logging.error(f"Preload container failed: {e}")
-            raise e
+            raise
 
         preload_end_time = datetime.datetime.now()
         preload_duration_seconds = calculate_client_tool_duration_and_check(
