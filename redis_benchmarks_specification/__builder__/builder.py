@@ -20,6 +20,10 @@ from redis_benchmarks_specification.__builder__.schema import (
 from redis_benchmarks_specification.__common__.builder_schema import (
     get_branch_version_from_test_details,
 )
+from redis_benchmarks_specification.__common__.startup_backlog import (
+    DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS,
+    reset_group_to_bounded_backlog,
+)
 from redis_benchmarks_specification.__common__.stream_contract import (
     read_stream_field,
 )
@@ -105,24 +109,22 @@ def clear_pending_messages_for_builder_consumer(conn, builder_group, builder_id)
         logging.error(f"Unexpected error clearing pending messages: {e}")
 
 
-def reset_builder_consumer_group_to_latest(conn, builder_group):
-    """Reset the builder consumer group position to only read new messages (skip old ones)"""
-    try:
-        # Set the consumer group position to '$' (latest) to skip all existing messages
-        conn.xgroup_setid(STREAM_KEYNAME_GH_EVENTS_COMMIT, builder_group, id="$")
-        logging.info(
-            f"Reset builder consumer group {builder_group} position to latest - will only process new messages"
-        )
+def reset_builder_consumer_group_to_latest(
+    conn, builder_group, max_age_seconds=DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS
+):
+    """Skip commits older than max_age_seconds, and only those.
 
-    except redis.exceptions.ResponseError as e:
-        if "NOGROUP" in str(e):
-            logging.info(f"Builder consumer group {builder_group} does not exist yet")
-        else:
-            logging.warning(f"Error resetting builder consumer group position: {e}")
-    except Exception as e:
-        logging.error(
-            f"Unexpected error resetting builder consumer group position: {e}"
-        )
+    Previously this set the group to "$", which also discarded every commit queued while a
+    builder happened to be restarting -- the never-explained "requests lost between the
+    commits stream and builds:<arch>" failure. See __common__/startup_backlog.py.
+    """
+    reset_group_to_bounded_backlog(
+        conn,
+        STREAM_KEYNAME_GH_EVENTS_COMMIT,
+        builder_group,
+        max_age_seconds=max_age_seconds,
+        label="builder",
+    )
 
 
 class ZipFileWithPermissions(ZipFile):
@@ -197,7 +199,13 @@ def main():
         "--skip-clear-pending-on-startup",
         default=False,
         action="store_true",
-        help="Skip automatically clearing pending messages and resetting consumer group position on startup. By default, pending messages are cleared and consumer group is reset to latest position to skip old work and recover from crashes.",
+        help="Skip automatically clearing pending messages and repositioning the consumer group on startup. By default, this consumer's pending messages are cleared and the group is moved past work older than --max-startup-backlog-age-seconds.",
+    )
+    parser.add_argument(
+        "--max-startup-backlog-age-seconds",
+        type=int,
+        default=DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS,
+        help="On startup, skip queued work older than this many seconds instead of discarding the entire queue. Work queued inside the window survives a restart. Set to 0 to preserve the whole backlog.",
     )
     add_datadir_arguments(parser, holds_server_data=False)
     args = parser.parse_args()
@@ -290,7 +298,9 @@ def main():
             "Clearing pending messages and resetting builder consumer group position on startup (default behavior)"
         )
         clear_pending_messages_for_builder_consumer(conn, builder_group, builder_id)
-        reset_builder_consumer_group_to_latest(conn, builder_group)
+        reset_builder_consumer_group_to_latest(
+            conn, builder_group, args.max_startup_backlog_age_seconds
+        )
     else:
         logging.info(
             "Skipping pending message cleanup and builder consumer group reset as requested"

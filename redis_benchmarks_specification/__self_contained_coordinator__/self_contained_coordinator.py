@@ -873,7 +873,12 @@ def main():
         clear_pending_messages_for_consumer(
             gh_event_conn, running_platform, consumer_pos, args.arch
         )
-        reset_consumer_group_to_latest(gh_event_conn, running_platform, args.arch)
+        reset_consumer_group_to_latest(
+            gh_event_conn,
+            running_platform,
+            args.arch,
+            max_age_seconds=args.max_startup_backlog_age_seconds,
+        )
     else:
         logging.info(
             "Skipping pending message cleanup and consumer group reset as requested"

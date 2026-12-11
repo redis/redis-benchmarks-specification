@@ -21,6 +21,9 @@ from redis_benchmarks_specification.__common__.env import (
     ALLOWED_PROFILERS,
 )
 from redis_benchmarks_specification.__common__.datadir import add_datadir_arguments
+from redis_benchmarks_specification.__common__.startup_backlog import (
+    DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS,
+)
 from redis_benchmarks_specification.__self_contained_coordinator__.idle_shutdown import (
     DEFAULT_IDLE_SHUTDOWN_MINUTES,
 )
@@ -223,7 +226,13 @@ def create_self_contained_coordinator_args(project_name):
         "--skip-clear-pending-on-startup",
         default=False,
         action="store_true",
-        help="Skip automatically clearing pending messages and resetting consumer group position on startup. By default, pending messages are cleared and consumer group is reset to latest position to skip old work and recover from crashes.",
+        help="Skip automatically clearing pending messages and repositioning the consumer group on startup. By default, this consumer's pending messages are cleared and the group is moved past work older than --max-startup-backlog-age-seconds.",
+    )
+    parser.add_argument(
+        "--max-startup-backlog-age-seconds",
+        type=int,
+        default=DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS,
+        help="On startup, skip queued work older than this many seconds instead of discarding the entire queue. Work queued inside the window survives a restart. Set to 0 to preserve the whole backlog.",
     )
     parser.add_argument(
         "--explicit-only",
