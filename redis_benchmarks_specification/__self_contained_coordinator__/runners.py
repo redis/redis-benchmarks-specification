@@ -8,6 +8,11 @@ import traceback
 
 import redis
 
+from redis_benchmarks_specification.__common__.startup_backlog import (
+    DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS,
+    reset_group_to_bounded_backlog,
+)
+
 from redisbench_admin.utils.local import check_dataset_local_requirements
 
 from redisbench_admin.run.common import (
@@ -161,28 +166,30 @@ def clear_pending_messages_for_consumer(
         logging.error(f"Unexpected error clearing pending messages: {e}")
 
 
-def reset_consumer_group_to_latest(conn, running_platform, arch="amd64"):
-    """Reset the consumer group position to only read new messages (skip old ones)"""
+def reset_consumer_group_to_latest(
+    conn,
+    running_platform,
+    arch="amd64",
+    max_age_seconds=DEFAULT_MAX_STARTUP_BACKLOG_AGE_SECONDS,
+):
+    """Skip work older than max_age_seconds, and only that work.
+
+    Previously this set the group to "$", which also discarded every job queued while this
+    runner happened to be busy or restarting -- silently, and in a way that made the lost
+    jobs look delivered. See __common__/startup_backlog.py.
+    """
     consumer_group_name = get_runners_consumer_group_name(running_platform)
     arch_specific_stream = get_arch_specific_stream_name(arch)
     logging.info(
-        f"Resetting consumer group position for architecture-specific stream: {arch_specific_stream}"
+        f"Repositioning consumer group position for architecture-specific stream: {arch_specific_stream}"
     )
-
-    try:
-        # Set the consumer group position to '$' (latest) to skip all existing messages
-        conn.xgroup_setid(arch_specific_stream, consumer_group_name, id="$")
-        logging.info(
-            f"Reset consumer group {consumer_group_name} position to latest on stream {arch_specific_stream} - will only process new messages"
-        )
-
-    except redis.exceptions.ResponseError as e:
-        if "NOGROUP" in str(e):
-            logging.info(f"Consumer group {consumer_group_name} does not exist yet")
-        else:
-            logging.warning(f"Error resetting consumer group position: {e}")
-    except Exception as e:
-        logging.error(f"Unexpected error resetting consumer group position: {e}")
+    reset_group_to_bounded_backlog(
+        conn,
+        arch_specific_stream,
+        consumer_group_name,
+        max_age_seconds=max_age_seconds,
+        label="consumer",
+    )
 
 
 def process_self_contained_coordinator_stream(
