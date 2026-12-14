@@ -27,9 +27,11 @@ maximum individual duration, not concurrent fan-out wall time. Benchmark clients
 and profilers still start after initial synchronization; their results describe
 the later workload. This change makes no performance improvement claim.
 
-The existing `parallel-fullsync-*` specs each have one replica; their names refer
-to parallel encoder streams, not simultaneous replicas. The serial-start caveat
-applies to topologies with more than one replica.
+The experimental `parallel-fullsync-*` specs each have one replica; their names
+refer to parallel encoder streams, not simultaneous replicas. They live in the
+opt-in suite folder `redis_benchmarks_specification/test-suites/experimental/parallel-fullsync`
+and require a server build that supports `parallel-fullsync-streams`. The
+serial-start caveat applies to topologies with more than one replica.
 
 Dataset checks intentionally require exact counts. A truncated or oversized
 preload must fail rather than become an apparent timing improvement; do not add a

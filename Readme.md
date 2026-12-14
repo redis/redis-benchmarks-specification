@@ -190,6 +190,16 @@ $ redis-benchmarks-spec-client-runner -h
 
 Alternative way of running redis-server for listeting is running via redis-benchmarks coordinator.
 
+The experimental parallel full-sync variants require a Redis build that supports
+`parallel-fullsync-streams`. They are not part of the default suite. To run them
+on a separate platform and consumer group dedicated to those builds, point `--test-suites-folder` at
+`redis_benchmarks_specification/test-suites/experimental/parallel-fullsync`.
+For an installed package, use the same directory under its installation path.
+On a shared build stream, use `--explicit-only` and target that platform in the
+trigger with `--target-platform`. Pass the same suite folder to the compare tool
+when reporting results from those variants.
+The ordinary replication full-sync tests remain in the default suite.
+
 You should now be able to print the following installed benchmark runner help:
 
 ```bash
