@@ -1279,7 +1279,7 @@ def test_spin_docker_cluster_redis():
             run_image,
             temporary_dir,
             mnt_point=mnt_point,
-            redis_arguments="",
+            redis_arguments="--bind 127.0.0.1",
             password=redis_password,
         )
 
@@ -1660,3 +1660,41 @@ def test_spin_docker_cluster_redis_waives_only_when_the_build_knows_the_config(
     older.mkdir()
     cmd = _spin_single_node_cluster(older, b"\x7fELF cluster-enabled\x00")
     assert flag not in cmd
+
+
+def test_cluster_waits_for_every_primary_in_the_same_poll(monkeypatch):
+    from redis_benchmarks_specification.__self_contained_coordinator__ import (
+        docker as coordinator,
+    )
+
+    first, peer = Mock(), Mock()
+    first.execute_command.side_effect = [
+        "cluster_state:ok",
+        "cluster_state:fail",
+        "cluster_state:ok",
+    ]
+    peer.execute_command.side_effect = [
+        b"cluster_state:fail\r\n",
+        b"cluster_state:ok\r\n",
+    ]
+    sleep = Mock()
+    monkeypatch.setattr(coordinator.time, "sleep", sleep)
+    coordinator._wait_for_cluster_ready([first, peer])
+    assert sleep.call_count == 2
+    assert first.execute_command.call_count == 3
+    assert peer.execute_command.call_count == 2
+
+
+def test_cluster_wait_keeps_one_deadline_for_all_primaries(monkeypatch):
+    import pytest
+    from redis_benchmarks_specification.__self_contained_coordinator__ import (
+        docker as coordinator,
+    )
+
+    first, peer = Mock(), Mock()
+    first.execute_command.return_value = "cluster_state:ok"
+    peer.execute_command.return_value = "cluster_state:fail"
+    monkeypatch.setattr(coordinator.time, "monotonic", Mock(side_effect=[0, 0, 60]))
+    monkeypatch.setattr(coordinator.time, "sleep", Mock())
+    with pytest.raises(RuntimeError, match="within 60s"):
+        coordinator._wait_for_cluster_ready([first, peer])
