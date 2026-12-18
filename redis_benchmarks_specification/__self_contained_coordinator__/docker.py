@@ -864,7 +864,12 @@ def spin_docker_cluster_redis(
             )
         )
 
-    # Wait for cluster_state:ok
+    _wait_for_cluster_ready(cluster_conns)
+    return cluster_conns, current_cpu_pos
+
+
+def _wait_for_cluster_ready(cluster_conns):
+    # Slot gossip can reach the first primary before its peers are ready.
     timeout = 60
     poll_interval = 0.5
     start = time.monotonic()
@@ -874,17 +879,18 @@ def spin_docker_cluster_redis(
             raise RuntimeError(
                 "Cluster did not reach 'ok' state within {}s".format(timeout)
             )
-        cluster_info = first.execute_command("CLUSTER", "INFO")
-        if isinstance(cluster_info, bytes):
-            cluster_info = cluster_info.decode()
-        if "cluster_state:ok" in cluster_info:
+        for conn in cluster_conns:
+            cluster_info = conn.execute_command("CLUSTER", "INFO")
+            if isinstance(cluster_info, bytes):
+                cluster_info = cluster_info.decode()
+            if "cluster_state:ok" not in cluster_info.splitlines():
+                break
+        else:
             logging.info(
                 "Cluster is ready (cluster_state:ok) after {:.1f}s".format(elapsed)
             )
-            break
+            return
         time.sleep(poll_interval)
-
-    return cluster_conns, current_cpu_pos
 
 
 def spin_up_redis_replicas(
