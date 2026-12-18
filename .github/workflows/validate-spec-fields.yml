@@ -5,25 +5,26 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
     name: Validate SPEC fields
     runs-on: ubuntu-latest
-    env:
-      ACTIONS_ALLOW_UNSECURE_COMMANDS: true
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
 
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
       with:
         python-version: '3.10'
 
-    - uses: docker-practice/actions-setup-docker@master
-
     - name: Install Poetry
       run: |
-        curl -sSL https://install.python-poetry.org | python3 -
+        pipx install --force --python "$(command -v python)" poetry==2.3.2
 
     - name: Install Dev requirements
       run: |
