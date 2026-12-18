@@ -21,7 +21,23 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from redis_benchmarks_specification.__compare__.compare import get_by_strings
+from redis_benchmarks_specification.__compare__.compare import (
+    _test_spec_link,
+    get_by_strings,
+)
+
+
+def test_compare_links_to_the_selected_nested_spec():
+    test_name = "fullsync-example"
+    suite_path = (
+        "redis_benchmarks_specification/test-suites/experimental/parallel-fullsync/"
+        "fullsync-example.yml"
+    )
+    assert _test_spec_link(test_name, {test_name: {"_repo_path": suite_path}}) == (
+        "[fullsync-example](https://github.com/redis/redis-benchmarks-specification/"
+        f"blob/main/{suite_path})"
+    )
+
 
 SUFFIXES = ("branch", "tag", "target_version", "target_branch", "hash")
 SIDES = ("baseline", "comparison")

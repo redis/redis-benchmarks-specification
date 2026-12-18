@@ -37,3 +37,5 @@ jobs:
     - name: Validate SPEC fields
       run: |
         poetry run redis-benchmarks-spec-cli --tool stats --fail-on-required-diff
+        poetry run redis-benchmarks-spec-cli --tool stats --fail-on-required-diff \
+          --test-suites-folder redis_benchmarks_specification/test-suites/experimental/parallel-fullsync

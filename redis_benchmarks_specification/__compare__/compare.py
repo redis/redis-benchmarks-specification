@@ -17,6 +17,7 @@ from tqdm import tqdm
 import argparse
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from io import StringIO
 import sys
@@ -47,6 +48,9 @@ from redis_benchmarks_specification.__common__.github import (
 )
 from redis_benchmarks_specification.__compare__.args import create_compare_arguments
 
+from redis_benchmarks_specification.__common__.env import (
+    SPECS_PATH_TEST_SUITES_DEFAULT_PATH,
+)
 from redis_benchmarks_specification.__common__.runner import get_benchmark_specs
 
 from redis_benchmarks_specification.__common__.package import (
@@ -487,6 +491,7 @@ def compare_command_logic(args, project_name, project_version):
         )
     )
     tests_with_config = {}
+    package_dir = Path(SPECS_PATH_TEST_SUITES_DEFAULT_PATH).resolve().parent
     for test_file in testsuite_spec_files:
         if args.defaults_filename in test_file:
             continue
@@ -495,6 +500,12 @@ def compare_command_logic(args, project_name, project_version):
             try:
                 benchmark_config = yaml.safe_load(stream)
                 test_name = benchmark_config["name"]
+                spec_file = Path(test_file).resolve()
+                if spec_file.is_relative_to(package_dir):
+                    benchmark_config["_repo_path"] = (
+                        Path("redis_benchmarks_specification")
+                        / spec_file.relative_to(package_dir)
+                    ).as_posix()
                 tests_with_config[test_name] = benchmark_config
                 if "tested-groups" in benchmark_config:
                     origin_tested_groups = benchmark_config["tested-groups"]
@@ -1784,6 +1795,14 @@ def get_by_strings(
     return baseline_str, by_str_baseline, comparison_str, by_str_comparison
 
 
+def _test_spec_link(test_name, tests_with_config):
+    repo_path = tests_with_config.get(test_name, {}).get(
+        "_repo_path", f"redis_benchmarks_specification/test-suites/{test_name}.yml"
+    )
+    github_link = "https://github.com/redis/redis-benchmarks-specification/blob/main"
+    return f"[{test_name}]({github_link}/{repo_path})"
+
+
 def process_single_test_comparison(
     test_name,
     tests_with_config,
@@ -1835,11 +1854,7 @@ def process_single_test_comparison(
         logging.error(f"Test does not contain spec info: {test_name}")
 
     metric_mode = original_metric_mode
-    compare_version = "main"
-    # GE
-    github_link = "https://github.com/redis/redis-benchmarks-specification/blob"
-    test_path = f"redis_benchmarks_specification/test-suites/{test_name}.yml"
-    test_link = f"[{test_name}]({github_link}/{compare_version}/{test_path})"
+    test_link = _test_spec_link(test_name, tests_with_config)
     multi_value_baseline = check_multi_value_filter(baseline_str)
     multi_value_comparison = check_multi_value_filter(comparison_str)
 
@@ -2215,11 +2230,7 @@ def process_single_env_comparison(
     largest_variance = 0.0
 
     metric_mode = original_metric_mode
-    compare_version = "main"
-    # GE
-    github_link = "https://github.com/redis/redis-benchmarks-specification/blob"
-    test_path = f"redis_benchmarks_specification/test-suites/{test_name}.yml"
-    test_link = f"[{test_name}]({github_link}/{compare_version}/{test_path})"
+    test_link = _test_spec_link(test_name, tests_with_config)
     multi_value_baseline = check_multi_value_filter(baseline_str)
     multi_value_comparison = check_multi_value_filter(comparison_str)
 

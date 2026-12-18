@@ -11,8 +11,10 @@ from redisbench_admin.utils.utils import get_ts_metric_name
 import logging
 
 from redis_benchmarks_specification.__common__.env import (
+    SPECS_PATH_TEST_SUITES_DEFAULT_PATH,
     STREAM_KEYNAME_NEW_BUILD_EVENTS,
 )
+from redis_benchmarks_specification.__common__.runner import get_benchmark_specs
 from redis_benchmarks_specification.__common__.spec import (
     extract_client_cpu_limit,
     extract_client_container_image,
@@ -581,21 +583,42 @@ def test_bgsave_duration_spec_wiring_matches_injector():
         )
 
 
+PARALLEL_FULLSYNC_SPECS = {
+    "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-02.yml",
+    "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-04.yml",
+    "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-04-16cpu.yml",
+    "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-08-16cpu.yml",
+}
+
+DEFAULT_SUITE_DIR = Path(SPECS_PATH_TEST_SUITES_DEFAULT_PATH)
+PARALLEL_FULLSYNC_DIR = DEFAULT_SUITE_DIR / "experimental" / "parallel-fullsync"
+
+
+def test_parallel_fullsync_specs_are_opt_in():
+    default_specs = {Path(path).name for path in get_benchmark_specs(DEFAULT_SUITE_DIR)}
+    opt_in_specs = {
+        Path(path).name for path in get_benchmark_specs(PARALLEL_FULLSYNC_DIR)
+    }
+    assert default_specs.isdisjoint(PARALLEL_FULLSYNC_SPECS)
+    assert opt_in_specs == PARALLEL_FULLSYNC_SPECS
+
+
 def test_replication_sync_spec_wiring_matches_injector():
     """Every spec exporting a ReplicationFullSync* jsonpath must use a Totals
     key inject_replication_sync_metrics() actually writes. A rename on either
     side otherwise exports an empty series with no exception, and a spec that
     exports the sync-seconds key must be a replica topology spec that
     preloads before the replica starts (otherwise it times an empty sync)."""
-    import glob
-
     injected = {}
     assert inject_replication_sync_metrics(injected, [1.0], 0) is True
     injected_keys = set(injected["ALL STATS"]["Totals"].keys())
     assert "ReplicationFullSyncSecondsV2" in injected_keys
 
     checked = []
-    for path in sorted(glob.glob("./redis_benchmarks_specification/test-suites/*.yml")):
+    spec_files = get_benchmark_specs(DEFAULT_SUITE_DIR) + get_benchmark_specs(
+        PARALLEL_FULLSYNC_DIR
+    )
+    for path in sorted(spec_files):
         with open(path, "r") as yml_file:
             try:
                 cfg = yaml.safe_load(yml_file)
@@ -629,10 +652,9 @@ def test_preload_before_replica_default_off():
     This guards against accidentally enabling the new ordering for tests
     that were tuned for the historical "preload after replica" behavior.
     """
-    import glob
-
-    spec_files = glob.glob("./redis_benchmarks_specification/test-suites/*.yml")
-    # The only spec that should have the flag is the 20M one we just added.
+    spec_files = get_benchmark_specs(DEFAULT_SUITE_DIR) + get_benchmark_specs(
+        PARALLEL_FULLSYNC_DIR
+    )
     enabled_specs = []
     for path in spec_files:
         with open(path, "r") as yml_file:
@@ -659,16 +681,12 @@ def test_preload_before_replica_default_off():
         "memtier_benchmark-20Mkeys-fullsync-raw-1KiB-repeated-load-disabled.yml",
         "memtier_benchmark-20Mkeys-fullsync-raw-1KiB-repeated-load-on-empty-db.yml",
         "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-no-rdbcomp.yml",
-        "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-02.yml",
-        "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-04.yml",
-        "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-04-16cpu.yml",
-        "memtier_benchmark-20Mkeys-load-string-with-1KiB-values-replica-only-parallel-fullsync-08-16cpu.yml",
         "memtier_benchmark-3Mkeys-string-set-1KiB-pipeline-10.yml",
         "memtier_benchmark-3Mkeys-string-set-1KiB-pipeline-10-rate-limited-40Kops.yml",
         "memtier_benchmark-140Kkeys-load-string-with-128KiB-values-randomdata-replica-only.yml",
         "memtier_benchmark-20Mkeys-fullsync-raw-1KiB-random-rdb-channel-load-disabled.yml",
         "memtier_benchmark-20Mkeys-fullsync-raw-1KiB-random-rdb-channel-load-on-empty-db.yml",
-    }
+    } | PARALLEL_FULLSYNC_SPECS
     assert (
         set(enabled_specs) == expected
     ), f"Unexpected specs with preload_before_replica enabled: {enabled_specs}"
