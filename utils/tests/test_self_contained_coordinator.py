@@ -2,7 +2,11 @@ import os
 from unittest.mock import Mock
 
 import docker
+import pytest
 import redis
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import ReadTimeout
+from urllib3.exceptions import ReadTimeoutError
 import yaml
 from pathlib import Path
 
@@ -23,6 +27,7 @@ from redis_benchmarks_specification.__common__.timeseries import (
     merge_default_and_config_metrics,
 )
 from redis_benchmarks_specification.__self_contained_coordinator__.self_contained_coordinator import (
+    data_prepopulation_step,
     self_contained_coordinator_blocking_read,
     stop_and_remove_container_safe,
 )
@@ -720,6 +725,90 @@ def test_extract_client_tool():
         benchmark_config = yaml.safe_load(yml_file)
         client_tool = extract_client_tool(benchmark_config)
         assert client_tool == "memtier_benchmark"
+
+
+@pytest.fixture
+def preload_container():
+    container = Mock(id="0123456789ab")
+    container.name = "preload"
+    return container
+
+
+def _run_preload_step(container):
+    docker_client = Mock()
+    docker_client.containers.run.return_value = container
+    data_prepopulation_step(
+        benchmark_config={
+            "dbconfig": {
+                "preload_tool": {
+                    "run_image": "memtier:test",
+                    "tool": "memtier_benchmark",
+                }
+            }
+        },
+        benchmark_tool_workdir="/mnt/client",
+        client_cpuset_cpus="0",
+        docker_client=docker_client,
+        git_hash="test-hash",
+        port=6379,
+        temporary_dir="/tmp/preload",
+        test_name="preload-timeout-regression",
+        redis_password=None,
+    )
+
+
+def test_preload_nonzero_exit_preserves_status_and_usage(preload_container):
+    usage = b"Usage: memtier_benchmark [options]\n--request-timeout <milliseconds>\n"
+    preload_container.wait.return_value = {"StatusCode": 2}
+    preload_container.logs.side_effect = [b"", usage]
+    preload_container.kill.side_effect = docker.errors.APIError("409 Conflict")
+
+    with pytest.raises(docker.errors.ContainerError) as error:
+        _run_preload_step(preload_container)
+
+    assert error.value.exit_status == 2
+    assert error.value.stderr == usage.decode("utf-8")
+    preload_container.kill.assert_not_called()
+    preload_container.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(
+    ("wait_error", "kill_error"),
+    [
+        (ReadTimeout("wait timed out"), RequestsConnectionError("daemon disconnected")),
+        (
+            RequestsConnectionError(ReadTimeoutError(None, "/wait", "read timed out")),
+            docker.errors.APIError("409 Conflict"),
+        ),
+    ],
+    ids=["direct-read-timeout", "response-body-read-timeout"],
+)
+def test_preload_wait_timeout_survives_kill_error(
+    preload_container, wait_error, kill_error
+):
+    preload_container.wait.side_effect = wait_error
+    preload_container.logs.return_value = b"preload output"
+    preload_container.kill.side_effect = kill_error
+
+    with pytest.raises(TimeoutError, match="Preload container timed out") as error:
+        _run_preload_step(preload_container)
+
+    assert error.value.__cause__ is wait_error
+    preload_container.logs.assert_called_once_with(stdout=True, stderr=True)
+    preload_container.kill.assert_called_once_with()
+    preload_container.remove.assert_called_once_with(force=True)
+
+
+def test_preload_wait_connection_error_is_not_a_timeout(preload_container):
+    wait_error = RequestsConnectionError("connection closed before timeout")
+    preload_container.wait.side_effect = wait_error
+
+    with pytest.raises(RequestsConnectionError) as error:
+        _run_preload_step(preload_container)
+
+    assert error.value is wait_error
+    preload_container.kill.assert_not_called()
+    preload_container.remove.assert_called_once_with(force=True)
 
 
 def test_generate_cpuset_cpus():
