@@ -15,8 +15,6 @@ jobs:
       fail-fast: false
     env:
       ACTIONS_ALLOW_UNSECURE_COMMANDS: true
-      USING_COVERAGE: "3.10"
-      USING_COVERAGE_OS: "ubuntu-latest"
       TOX_DOCKER_GATEWAY: localhost
 
     runs-on: ${{ matrix.os }}
@@ -41,14 +39,3 @@ jobs:
     - name: Run tox
       run: |
         tox
-
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v6
-      if: contains(env.USING_COVERAGE, matrix.python-version) && contains(env.USING_COVERAGE_OS, matrix.os)
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        file: ./coverage.xml
-        flags: unittests
-        name: codecov-umbrella
-        fail_ci_if_error: false
-        verbose: true
