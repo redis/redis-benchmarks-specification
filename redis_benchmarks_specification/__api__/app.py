@@ -1,4 +1,5 @@
 import json
+import logging
 
 from flask import jsonify
 import redis
@@ -15,12 +16,71 @@ from redis_benchmarks_specification.__common__.env import (
     PULL_REQUEST_TRIGGER_LABEL,
     BENCHMARK_PR_DIFF_SCOPING,
     BENCHMARK_PR_MAX_FILES,
+    BENCHMARK_PUSH_DEDUPE_SECS,
     GH_TOKEN,
+    STREAM_KEYNAME_GH_EVENTS_COMMIT,
     is_buildable_sha,
 )
 from redis_benchmarks_specification.__common__.scope import compute_pr_scope_fields
 
 SIG_HEADER = "X-Hub-Signature"
+
+
+def _release_push_claim(conn, claim_key):
+    try:
+        conn.delete(claim_key)
+    except redis.exceptions.RedisError as e:
+        logging.warning("Could not release push claim {}: {}".format(claim_key, e))
+
+
+def enqueue_push_commit_once(conn, fields, gh_org, gh_repo, rerun=False):
+    """Enqueue a pushed commit unless the same (repo, ref, sha) was already enqueued.
+
+    Returns (result, reply_fields, err_message, enqueued). The claim is taken before the
+    archive fetch so concurrent deliveries cannot both pass, and released when the enqueue
+    fails so a redelivery can retry. `rerun` enqueues even when already claimed: a force-push
+    back to a benchmarked commit must run again, or the branch's newest point stays on the
+    commit the branch just dropped.
+    """
+    claim_key = None
+    if BENCHMARK_PUSH_DEDUPE_SECS > 0:
+        claim_key = "{}:enqueued:{}/{}:{}:{}".format(
+            STREAM_KEYNAME_GH_EVENTS_COMMIT,
+            gh_org,
+            gh_repo,
+            fields["ref_label"],
+            fields["git_hash"],
+        )
+        try:
+            claimed = conn.set(
+                claim_key, 1, nx=not rerun, ex=BENCHMARK_PUSH_DEDUPE_SECS
+            )
+        except redis.exceptions.RedisError as e:
+            # Fail open: a missing ACL grant on the claim key must not stop benchmarks.
+            logging.warning(
+                "Push dedupe unavailable ({}); enqueuing {} without it".format(
+                    e, fields["git_hash"]
+                )
+            )
+            claim_key = None
+            claimed = True
+        if not claimed:
+            reply_fields = dict(fields)
+            reply_fields["message"] = "commit already enqueued for {}".format(
+                fields["ref_label"]
+            )
+            return True, reply_fields, None, False
+    try:
+        result, reply_fields, err_message = commit_schema_to_stream(
+            fields, conn, gh_org, gh_repo
+        )
+    except Exception:
+        if claim_key is not None:
+            _release_push_claim(conn, claim_key)
+        raise
+    if result is False and claim_key is not None:
+        _release_push_claim(conn, claim_key)
+    return result, reply_fields, err_message, True
 
 
 def should_action(action):
@@ -232,9 +292,24 @@ def create_app(conn, user, test_config=None):
                         event_type, fields_after
                     )
                 )
-                result, response_data, err_message = commit_schema_to_stream(
-                    fields_after, conn, gh_org, gh_repo
-                )
+                if pull_request_number is None:
+                    # Labeled PRs are left alone so a re-label still re-runs on purpose.
+                    (
+                        result,
+                        response_data,
+                        err_message,
+                        _,
+                    ) = enqueue_push_commit_once(
+                        conn,
+                        fields_after,
+                        gh_org,
+                        gh_repo,
+                        rerun=bool(request_data.get("forced")),
+                    )
+                else:
+                    result, response_data, err_message = commit_schema_to_stream(
+                        fields_after, conn, gh_org, gh_repo
+                    )
                 app.logger.info(
                     "Using event {} to trigger benchmark. final fields: {}".format(
                         event_type, response_data
@@ -261,13 +336,22 @@ def create_app(conn, user, test_config=None):
                             event_type, fields_before
                         )
                     )
-                    result, baseline_response, err_message = commit_schema_to_stream(
-                        fields_before, conn, gh_org, gh_repo
-                    )
+                    (
+                        result,
+                        baseline_response,
+                        err_message,
+                        baseline_enqueued,
+                    ) = enqueue_push_commit_once(conn, fields_before, gh_org, gh_repo)
                     if result is False:
                         app.logger.error(
                             "Baseline commit {} could not be enqueued: {}".format(
                                 before_sha, err_message
+                            )
+                        )
+                    elif not baseline_enqueued:
+                        app.logger.info(
+                            "Skipping previous-tip baseline {}: already enqueued for {}".format(
+                                before_sha, ref_label
                             )
                         )
                     else:
